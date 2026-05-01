@@ -8,14 +8,14 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Timelike};
 use clap::Parser;
 use os_info;
 use rand::Rng;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time};
 use tower_lsp::{jsonrpc, lsp_types::*, Client as LspClient, LanguageServer, LspService, Server};
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
@@ -123,7 +123,7 @@ struct CurrentFile {
 struct CodetimeServer {
     lsp_client: LspClient,
     http_client: Client,
-    settings: ArcSwap<Settings>,
+    settings: Arc<ArcSwap<Settings>>,
     current_file: Mutex<CurrentFile>,
     file_languages: Mutex<HashMap<String, String>>,
     project_root: ArcSwap<String>,
@@ -320,11 +320,101 @@ fn guess_language(path: &str) -> String {
     .to_string()
 }
 
+// ── Duration helpers ─────────────────────────────────────────────────────────
+
+/// Minutes elapsed since local midnight — the "Today" window.
+fn minutes_since_midnight() -> u64 {
+    let now = Local::now();
+    now.hour() as u64 * 60 + now.minute() as u64
+}
+
+/// Format a raw minute count into a human-readable English string.
+/// e.g. 154 → "2 hours 34 minutes", 45 → "45 minutes", 0 → "< 1 minute"
+fn format_duration(total_minutes: u64) -> String {
+    let hours = total_minutes / 60;
+    let mins = total_minutes % 60;
+    match (hours, mins) {
+        (0, 0) => "< 1 minute".to_string(),
+        (0, m) => format!("{m} minute{}", if m == 1 { "" } else { "s" }),
+        (h, 0) => format!("{h} hour{}", if h == 1 { "" } else { "s" }),
+        (h, m) => format!(
+            "{h} hour{} {m} minute{}",
+            if h == 1 { "" } else { "s" },
+            if m == 1 { "" } else { "s" },
+        ),
+    }
+}
+
 // ── Core event logic ──────────────────────────────────────────────────────────
 
 impl CodetimeServer {
     async fn log(&self, level: MessageType, msg: impl Into<String>) {
         self.lsp_client.log_message(level, msg.into()).await;
+    }
+
+    /// Fetch today's coding time from the API and log it at INFO level.
+    async fn fetch_and_log_duration(&self) {
+        let settings = self.settings.load_full();
+
+        let token = match &settings.token {
+            Some(t) if !t.is_empty() => t.clone(),
+            _ => return, // no token yet – silently skip
+        };
+
+        let today_minutes = minutes_since_midnight();
+        let url = format!(
+            "{}/v3/users/self/minutes?minutes={today_minutes}",
+            settings.server_entrypoint
+        );
+
+        match self
+            .http_client
+            .get(&url)
+            .bearer_auth(&token)
+            .header("User-Agent", "CodeTime Client/Zed")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                match resp.json::<serde_json::Value>().await {
+                    Ok(body) => {
+                        if let Some(mins) = body.get("minutes").and_then(|v| v.as_u64()) {
+                            let text = format_duration(mins);
+                            self.log(
+                                MessageType::INFO,
+                                format!("CodeTime today: {text}  ({mins} min)"),
+                            )
+                            .await;
+                        }
+                    }
+                    Err(e) => {
+                        self.log(
+                            MessageType::WARNING,
+                            format!("[duration] failed to parse response: {e}"),
+                        )
+                        .await;
+                    }
+                }
+            }
+            Ok(resp) if resp.status().as_u16() == 401 => {
+                self.log(MessageType::WARNING, "[duration] 401 – token invalid")
+                    .await;
+            }
+            Ok(resp) => {
+                self.log(
+                    MessageType::WARNING,
+                    format!("[duration] API returned {}", resp.status()),
+                )
+                .await;
+            }
+            Err(e) => {
+                self.log(
+                    MessageType::WARNING,
+                    format!("[duration] request failed: {e}"),
+                )
+                .await;
+            }
+        }
     }
 
     async fn handle_event(&self, url: &Url, language: Option<String>, event_type: &str) {
@@ -619,6 +709,86 @@ impl LanguageServer for CodetimeServer {
             )
             .await;
         }
+
+        // ── Fetch today's duration immediately, then every 60 s ────────────────
+        // Clone the fields the background task needs. Because `settings` is
+        // Arc<ArcSwap<>> it always reflects the latest token / server config.
+        let lsp = self.lsp_client.clone();
+        let http = self.http_client.clone();
+        let setts = Arc::clone(&self.settings);
+
+        tokio::spawn(async move {
+            // Helper that borrows the cloned handles – avoids repeating the
+            // fetch logic inline.
+            let fetch = |settings: Arc<Settings>| {
+                let http = http.clone();
+                let lsp = lsp.clone();
+                async move {
+                    let token = match &settings.token {
+                        Some(t) if !t.is_empty() => t.clone(),
+                        _ => return,
+                    };
+
+                    let today_mins = minutes_since_midnight();
+                    let url = format!(
+                        "{}/v3/users/self/minutes?minutes={today_mins}",
+                        settings.server_entrypoint
+                    );
+
+                    match http
+                        .get(&url)
+                        .bearer_auth(&token)
+                        .header("User-Agent", "CodeTime Client/Zed")
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            if let Ok(body) = resp.json::<serde_json::Value>().await {
+                                if let Some(mins) = body.get("minutes").and_then(|v| v.as_u64()) {
+                                    lsp.log_message(
+                                        MessageType::INFO,
+                                        format!(
+                                            "CodeTime today: {}  ({mins} min)",
+                                            format_duration(mins)
+                                        ),
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        Ok(resp) if resp.status().as_u16() == 401 => {
+                            lsp.log_message(MessageType::WARNING, "[duration] 401 – token invalid")
+                                .await;
+                        }
+                        Ok(resp) => {
+                            lsp.log_message(
+                                MessageType::WARNING,
+                                format!("[duration] API returned {}", resp.status()),
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            lsp.log_message(
+                                MessageType::WARNING,
+                                format!("[duration] request failed: {e}"),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            };
+
+            // Run immediately on start-up…
+            fetch(setts.load_full()).await;
+
+            // …then every 60 seconds.
+            let mut interval = time::interval(time::Duration::from_secs(60));
+            interval.tick().await; // consume the first (immediate) tick
+            loop {
+                interval.tick().await;
+                fetch(setts.load_full()).await;
+            }
+        });
     }
 
     async fn shutdown(&self) -> jsonrpc::Result<()> {
@@ -703,7 +873,7 @@ async fn main() {
         Arc::new(CodetimeServer {
             lsp_client,
             http_client: Client::new(),
-            settings: ArcSwap::from_pointee(settings),
+            settings: Arc::new(ArcSwap::from_pointee(settings)),
             current_file: Mutex::new(CurrentFile {
                 uri: String::new(),
                 timestamp: Local::now(),
