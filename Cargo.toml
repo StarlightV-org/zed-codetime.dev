@@ -1,0 +1,19 @@
+[package]
+name = "zed-codetime"
+version = "0.0.1"
+edition = "2021"
+
+[lib]
+name = "zed_codetime"
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.7.0"
+
+[workspace]
+members = ["codetime-lsp"]
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

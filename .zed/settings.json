@@ -1,0 +1,18 @@
+{
+  "lsp": {
+    "codetime": {
+      "initialization_options": {
+        // Override the project name shown on codetime.dev dashboard.
+        // If omitted, the workspace folder name is used.
+        "projectName": "zed-codetime",
+
+        // Your API token from https://codetime.dev
+        // Can also be set via the CODETIME_TOKEN env var or ~/.config/codetime/token
+        // "token": "YOUR_TOKEN_HERE",
+
+        // Only needed if you self-host the API (default: https://api.codetime.dev)
+        // "serverEntrypoint": "https://api.codetime.dev"
+      },
+    },
+  },
+}
