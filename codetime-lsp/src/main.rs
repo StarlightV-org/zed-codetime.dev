@@ -3,7 +3,7 @@ use std::{
     env, fs,
     path::PathBuf,
     process::Command as StdCommand,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -128,6 +128,8 @@ struct CodetimeServer {
     file_languages: Mutex<HashMap<String, String>>,
     project_root: ArcSwap<String>,
     project_name: ArcSwap<String>,
+    /// Set in `main` via `Arc::new_cyclic` for the duration poll task.
+    weak_self: Weak<CodetimeServer>,
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -681,6 +683,11 @@ impl LanguageServer for CodetimeServer {
                         ..Default::default()
                     },
                 )),
+                hover_provider: Some(HoverProviderCapability::Simple(true)),
+                completion_provider: Some(CompletionOptions {
+                    resolve_provider: Some(false),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         })
@@ -711,82 +718,14 @@ impl LanguageServer for CodetimeServer {
         }
 
         // ── Fetch today's duration immediately, then every 60 s ────────────────
-        // Clone the fields the background task needs. Because `settings` is
-        // Arc<ArcSwap<>> it always reflects the latest token / server config.
-        let lsp = self.lsp_client.clone();
-        let http = self.http_client.clone();
-        let setts = Arc::clone(&self.settings);
-
+        let weak = self.weak_self.clone();
         tokio::spawn(async move {
-            // Helper that borrows the cloned handles – avoids repeating the
-            // fetch logic inline.
-            let fetch = |settings: Arc<Settings>| {
-                let http = http.clone();
-                let lsp = lsp.clone();
-                async move {
-                    let token = match &settings.token {
-                        Some(t) if !t.is_empty() => t.clone(),
-                        _ => return,
-                    };
-
-                    let today_mins = minutes_since_midnight();
-                    let url = format!(
-                        "{}/v3/users/self/minutes?minutes={today_mins}",
-                        settings.server_entrypoint
-                    );
-
-                    match http
-                        .get(&url)
-                        .bearer_auth(&token)
-                        .header("User-Agent", "CodeTime Client/Zed")
-                        .send()
-                        .await
-                    {
-                        Ok(resp) if resp.status().is_success() => {
-                            if let Ok(body) = resp.json::<serde_json::Value>().await {
-                                if let Some(mins) = body.get("minutes").and_then(|v| v.as_u64()) {
-                                    lsp.log_message(
-                                        MessageType::INFO,
-                                        format!(
-                                            "CodeTime today: {}  ({mins} min)",
-                                            format_duration(mins)
-                                        ),
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                        Ok(resp) if resp.status().as_u16() == 401 => {
-                            lsp.log_message(MessageType::WARNING, "[duration] 401 – token invalid")
-                                .await;
-                        }
-                        Ok(resp) => {
-                            lsp.log_message(
-                                MessageType::WARNING,
-                                format!("[duration] API returned {}", resp.status()),
-                            )
-                            .await;
-                        }
-                        Err(e) => {
-                            lsp.log_message(
-                                MessageType::WARNING,
-                                format!("[duration] request failed: {e}"),
-                            )
-                            .await;
-                        }
-                    }
-                }
-            };
-
-            // Run immediately on start-up…
-            fetch(setts.load_full()).await;
-
-            // …then every 60 seconds.
-            let mut interval = time::interval(time::Duration::from_secs(60));
-            interval.tick().await; // consume the first (immediate) tick
             loop {
-                interval.tick().await;
-                fetch(setts.load_full()).await;
+                match weak.upgrade() {
+                    Some(server) => server.fetch_and_log_duration().await,
+                    None => break,
+                }
+                time::sleep(time::Duration::from_secs(60)).await;
             }
         });
     }
@@ -795,6 +734,47 @@ impl LanguageServer for CodetimeServer {
         self.log(MessageType::INFO, "CodeTime LSP shutting down")
             .await;
         Ok(())
+    }
+
+    /// Advertises hover so the client may query this server; we return no content so the
+    /// primary language server (e.g. rust-analyzer) supplies real hovers.
+    async fn hover(&self, params: HoverParams) -> jsonrpc::Result<Option<Hover>> {
+        let uri = &params.text_document_position_params.text_document.uri;
+        let path = url_to_path(uri);
+        self.log(
+            MessageType::LOG,
+            format!(
+                "[hover] file={path:?}  line={}  col={}",
+                params.text_document_position_params.position.line,
+                params.text_document_position_params.position.character,
+            ),
+        )
+        .await;
+        Ok(None)
+    }
+
+    /// Advertises completion for the same reason as [`Self::hover`].
+    async fn completion(
+        &self,
+        params: CompletionParams,
+    ) -> jsonrpc::Result<Option<CompletionResponse>> {
+        let uri = &params.text_document_position.text_document.uri;
+        let path = url_to_path(uri);
+        let ctx = params
+            .context
+            .as_ref()
+            .map(|c| format!("trigger_kind={:?}", c.trigger_kind))
+            .unwrap_or_else(|| "no_context".to_string());
+        self.log(
+            MessageType::LOG,
+            format!(
+                "[completion] file={path:?}  line={}  col={}  {ctx}",
+                params.text_document_position.position.line,
+                params.text_document_position.position.character,
+            ),
+        )
+        .await;
+        Ok(None)
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
@@ -870,7 +850,7 @@ async fn main() {
     let stdout = tokio::io::stdout();
 
     let (service, socket) = LspService::new(|lsp_client| {
-        Arc::new(CodetimeServer {
+        Arc::new_cyclic(|weak| CodetimeServer {
             lsp_client,
             http_client: Client::new(),
             settings: Arc::new(ArcSwap::from_pointee(settings)),
@@ -881,6 +861,7 @@ async fn main() {
             file_languages: Mutex::new(HashMap::new()),
             project_root: ArcSwap::from_pointee(String::new()),
             project_name: ArcSwap::from_pointee(String::new()),
+            weak_self: weak.clone(),
         })
     });
 
