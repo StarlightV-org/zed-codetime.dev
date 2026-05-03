@@ -427,7 +427,7 @@ impl CodetimeServer {
         );
 
         // ── Debounce ─────────────────────────────────────────────────────────
-        const DEBOUNCE_SECS: i64 = 120;
+        const DEBOUNCE_SECS: i64 = 30;
         let should_send = {
             let cf = self.current_file.lock().await;
             let elapsed = (Local::now() - cf.timestamp).num_seconds();
@@ -750,6 +750,8 @@ impl LanguageServer for CodetimeServer {
             ),
         )
         .await;
+        let lang = self.file_languages.lock().await.get(&path).cloned();
+        self.handle_event(uri, lang, "changeEditorVisibleRanges").await;
         Ok(None)
     }
 
@@ -774,6 +776,8 @@ impl LanguageServer for CodetimeServer {
             ),
         )
         .await;
+        let lang = self.file_languages.lock().await.get(&path).cloned();
+        self.handle_event(uri, lang, "changeEditorVisibleRanges").await;
         Ok(None)
     }
 
