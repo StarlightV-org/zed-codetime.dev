@@ -1,6 +1,6 @@
 [package]
 name = "codetime-lsp"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 description = "CodeTime language server for Zed – sends coding events to codetime.dev"
 
@@ -39,6 +39,17 @@ rand = "0.8"
 
 # OS name detection (e.g. "Windows 11", "macOS 14.0")
 os_info = "3"
+resvg = "0.43"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.release]
 opt-level = "s"

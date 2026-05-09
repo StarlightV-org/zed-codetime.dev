@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     env, fs,
+    io,
     path::PathBuf,
     process::Command as StdCommand,
     sync::{Arc, Weak},
@@ -13,10 +14,682 @@ use clap::Parser;
 use os_info;
 use rand::Rng;
 use reqwest::Client;
+#[cfg(windows)]
+use resvg::{tiny_skia, usvg};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::{sync::Mutex, time};
 use tower_lsp::{jsonrpc, lsp_types::*, Client as LspClient, LanguageServer, LspService, Server};
+#[cfg(windows)]
+use windows_sys::Win32::{
+    Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::{
+        BeginPaint, CreateBitmap, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+        SetBkMode, SetTextColor, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBITMAP, PAINTSTRUCT, TRANSPARENT,
+    },
+    System::Threading::CreateMutexW,
+    UI::{
+        Shell::{ShellExecuteW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW},
+        WindowsAndMessaging::{
+            AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+            DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, PostQuitMessage,
+            RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu,
+            TranslateMessage, GetWindowRect, KillTimer, LoadCursorW, SetCursor, CS_HREDRAW, CS_VREDRAW,
+            CW_USEDEFAULT, HICON, HMENU, ICONINFO, IDC_ARROW, MSG, SW_HIDE, SW_SHOWNOACTIVATE,
+            SWP_NOACTIVATE, SWP_SHOWWINDOW,
+            TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP,
+            WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_USER, WNDCLASSW,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        },
+    },
+};
+
+#[cfg(windows)]
+const TRAY_MUTEX_NAME: &str = "Global\\CodeTimeZedLspTrayMutex";
+#[cfg(windows)]
+const TRAY_WINDOW_CLASS: &str = "CodeTimeZedTrayWindowClass";
+#[cfg(windows)]
+const TRAY_WINDOW_TITLE: &str = "CodeTime Zed Tray";
+#[cfg(windows)]
+const TRAY_MESSAGE_ID: u32 = WM_USER + 1;
+#[cfg(windows)]
+const POPUP_WINDOW_CLASS: &str = "CodeTimeZedPopupWindowClass";
+#[cfg(windows)]
+const TRAY_MENU_SHOW_ID: usize = 1001;
+#[cfg(windows)]
+const TRAY_MENU_EXIT_ID: usize = 1002;
+#[cfg(windows)]
+const POPUP_WIDTH: i32 = 320;
+#[cfg(windows)]
+const POPUP_MIN_HEIGHT: i32 = 170;
+#[cfg(windows)]
+const BUTTON_LEFT: i32 = 14;
+#[cfg(windows)]
+const BUTTON_PADDING_BOTTOM: i32 = 14;
+#[cfg(windows)]
+const BUTTON_WIDTH: i32 = 292;
+#[cfg(windows)]
+const BUTTON_HEIGHT: i32 = 28;
+#[cfg(windows)]
+const DASHBOARD_URL: &str = "https://codetime.dev/en/dashboard";
+#[cfg(windows)]
+const TRAY_ICON_SIZE: u32 = 16;
+#[cfg(windows)]
+const POPUP_HIDE_TIMER_ID: usize = 42;
+#[cfg(windows)]
+const POPUP_HIDE_TIMEOUT_MS: u64 = 500;
+#[cfg(windows)]
+const POPUP_TIMER_INTERVAL_MS: u32 = 200;
+#[cfg(windows)]
+const TRAY_HOVER_RADIUS_PX: i32 = 14;
+
+#[cfg(windows)]
+static mut POPUP_HWND: HWND = std::ptr::null_mut();
+#[cfg(windows)]
+static mut TRAY_ICON_HANDLE: HICON = std::ptr::null_mut();
+#[cfg(windows)]
+static mut POPUP_VISIBLE: bool = false;
+#[cfg(windows)]
+static mut LAST_HOVER_MS: u64 = 0;
+#[cfg(windows)]
+static mut POPUP_ANCHOR: POINT = POINT { x: 0, y: 0 };
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+struct TrayState {
+    today_minutes: u64,
+    updated_unix_ms: u64,
+    processes: HashMap<u32, TrayProcessState>,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+struct TrayProcessState {
+    project: String,
+    last_seen_unix_ms: u64,
+}
+
+impl Default for TrayState {
+    fn default() -> Self {
+        Self {
+            today_minutes: 0,
+            updated_unix_ms: 0,
+            processes: HashMap::new(),
+        }
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn tray_state_file() -> PathBuf {
+    env::temp_dir().join("codetime-zed-tray-state.json")
+}
+
+fn read_tray_state() -> TrayState {
+    fs::read_to_string(tray_state_file())
+        .ok()
+        .and_then(|s| serde_json::from_str::<TrayState>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_tray_state(state: &TrayState) -> io::Result<()> {
+    let body = serde_json::to_string(state)?;
+    fs::write(tray_state_file(), body)
+}
+
+fn update_tray_process(project: String) {
+    let now = now_unix_ms();
+    let mut state = read_tray_state();
+    state.updated_unix_ms = now;
+    state.processes.insert(
+        std::process::id(),
+        TrayProcessState {
+            project,
+            last_seen_unix_ms: now,
+        },
+    );
+    let _ = write_tray_state(&state);
+}
+
+fn remove_tray_process() {
+    let mut state = read_tray_state();
+    state.processes.remove(&std::process::id());
+    state.updated_unix_ms = now_unix_ms();
+    let _ = write_tray_state(&state);
+}
+
+fn active_projects(state: &TrayState) -> Vec<String> {
+    const STALE_MS: u64 = 120_000;
+    let now = now_unix_ms();
+    let mut names: Vec<String> = state
+        .processes
+        .values()
+        .filter(|entry| now.saturating_sub(entry.last_seen_unix_ms) <= STALE_MS)
+        .map(|entry| entry.project.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[cfg(windows)]
+fn to_wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn fill_wide_buf(dst: &mut [u16], src: &str) {
+    let mut encoded = src.encode_utf16();
+    let len = dst.len().saturating_sub(1);
+    for (i, c) in (&mut encoded).take(len).enumerate() {
+        dst[i] = c;
+    }
+}
+
+#[cfg(windows)]
+fn make_tray_tooltip() -> [u16; 128] {
+    let mut tip = [0u16; 128];
+    fill_wide_buf(&mut tip, "CodeTime for Zed");
+    tip
+}
+
+#[cfg(windows)]
+fn dashboard_url_wide() -> Vec<u16> {
+    to_wide(DASHBOARD_URL)
+}
+
+#[cfg(windows)]
+fn open_dashboard() {
+    let op = to_wide("open");
+    let url = dashboard_url_wide();
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            url.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNOACTIVATE,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn popup_button_rect() -> RECT {
+    let state = read_tray_state();
+    let projects = active_projects(&state);
+    let project_rows = if projects.is_empty() { 1 } else { projects.len() as i32 };
+    let popup_height = popup_height_for_projects(project_rows);
+    let button_top = popup_height - BUTTON_HEIGHT - BUTTON_PADDING_BOTTOM;
+    RECT {
+        left: BUTTON_LEFT,
+        top: button_top,
+        right: BUTTON_LEFT + BUTTON_WIDTH,
+        bottom: button_top + BUTTON_HEIGHT,
+    }
+}
+
+#[cfg(windows)]
+fn point_in_rect(x: i32, y: i32, rect: RECT) -> bool {
+    x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom
+}
+
+#[cfg(windows)]
+unsafe fn mark_hover() {
+    LAST_HOVER_MS = now_unix_ms();
+}
+
+#[cfg(windows)]
+unsafe fn cursor_inside_popup() -> bool {
+    if POPUP_HWND.is_null() || !POPUP_VISIBLE {
+        return false;
+    }
+    let mut cursor = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut cursor);
+    let mut rect: RECT = std::mem::zeroed();
+    if GetWindowRect(POPUP_HWND, &mut rect) == 0 {
+        return false;
+    }
+    cursor.x >= rect.left && cursor.x <= rect.right && cursor.y >= rect.top && cursor.y <= rect.bottom
+}
+
+#[cfg(windows)]
+unsafe fn cursor_over_tray_anchor() -> bool {
+    let mut cursor = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut cursor);
+    let left = POPUP_ANCHOR.x - TRAY_HOVER_RADIUS_PX;
+    let right = POPUP_ANCHOR.x + TRAY_HOVER_RADIUS_PX;
+    let top = POPUP_ANCHOR.y - TRAY_HOVER_RADIUS_PX;
+    let bottom = POPUP_ANCHOR.y + TRAY_HOVER_RADIUS_PX;
+    cursor.x >= left && cursor.x <= right && cursor.y >= top && cursor.y <= bottom
+}
+
+#[cfg(windows)]
+unsafe fn draw_popup(hwnd: HWND) {
+    let state = read_tray_state();
+    let projects = active_projects(&state);
+    let project_rows = if projects.is_empty() { 1 } else { projects.len() as i32 };
+    let popup_height = popup_height_for_projects(project_rows);
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    if hdc.is_null() {
+        return;
+    }
+
+    let client = RECT {
+        left: 0,
+        top: 0,
+        right: POPUP_WIDTH,
+        bottom: popup_height,
+    };
+    let background = CreateSolidBrush(0x00151515u32);
+    FillRect(hdc, &client, background);
+    DeleteObject(background as _);
+
+    SetBkMode(hdc, TRANSPARENT as i32);
+    SetTextColor(hdc, 0x00F2F2F2u32);
+
+    let title = to_wide("CodeTime");
+    let mut title_rect = RECT {
+        left: 16,
+        top: 12,
+        right: POPUP_WIDTH - 16,
+        bottom: 36,
+    };
+    DrawTextW(
+        hdc,
+        title.as_ptr(),
+        -1,
+        &mut title_rect,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
+
+    let today_text = to_wide(&format!("Today: {}", format_duration(state.today_minutes)));
+    let mut today_rect = RECT {
+        left: 16,
+        top: 40,
+        right: POPUP_WIDTH - 16,
+        bottom: 60,
+    };
+    DrawTextW(
+        hdc,
+        today_text.as_ptr(),
+        -1,
+        &mut today_rect,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
+
+    let projects_text = if projects.is_empty() {
+        "Projects: none".to_string()
+    } else {
+        format!("Projects:\n- {}", projects.join("\n- "))
+    };
+    let project_text = to_wide(&projects_text);
+    let mut project_rect = RECT {
+        left: 16,
+        top: 62,
+        right: POPUP_WIDTH - 16,
+        bottom: popup_height - BUTTON_HEIGHT - BUTTON_PADDING_BOTTOM - 8,
+    };
+    DrawTextW(
+        hdc,
+        project_text.as_ptr(),
+        -1,
+        &mut project_rect,
+        DT_LEFT,
+    );
+
+    let mut button = popup_button_rect();
+    let button_brush = CreateSolidBrush(0x002A7FFFu32);
+    FillRect(hdc, &button, button_brush);
+    DeleteObject(button_brush as _);
+
+    let button_text = to_wide("Open Dashboard");
+    SetTextColor(hdc, 0x00FFFFFFu32);
+    DrawTextW(
+        hdc,
+        button_text.as_ptr(),
+        -1,
+        &mut button,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT,
+    );
+
+    EndPaint(hwnd, &ps);
+}
+
+#[cfg(windows)]
+fn show_tray_popup(anchor: POINT) {
+    unsafe {
+        if POPUP_HWND.is_null() {
+            return;
+        }
+        mark_hover();
+        if POPUP_VISIBLE {
+            return;
+        }
+        if !POPUP_VISIBLE {
+            POPUP_ANCHOR = anchor;
+            let state = read_tray_state();
+            let projects = active_projects(&state);
+            let project_rows = if projects.is_empty() { 1 } else { projects.len() as i32 };
+            let popup_height = popup_height_for_projects(project_rows);
+            let x = (POPUP_ANCHOR.x - POPUP_WIDTH + 24).max(0);
+            let y = (POPUP_ANCHOR.y - popup_height - 10).max(0);
+            SetWindowPos(
+                POPUP_HWND,
+                std::ptr::null_mut(),
+                x,
+                y,
+                POPUP_WIDTH,
+                popup_height,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            );
+        }
+        ShowWindow(POPUP_HWND, SW_SHOWNOACTIVATE);
+        POPUP_VISIBLE = true;
+    }
+}
+
+#[cfg(windows)]
+fn hide_popup() {
+    unsafe {
+        if POPUP_HWND.is_null() || !POPUP_VISIBLE {
+            return;
+        }
+        ShowWindow(POPUP_HWND, SW_HIDE);
+        POPUP_VISIBLE = false;
+    }
+}
+
+#[cfg(windows)]
+fn popup_height_for_projects(project_rows: i32) -> i32 {
+    let rows = project_rows.max(1);
+    let content = 62 + rows * 18 + 12 + BUTTON_HEIGHT + BUTTON_PADDING_BOTTOM;
+    POPUP_MIN_HEIGHT.max(content)
+}
+
+#[cfg(windows)]
+fn try_start_windows_tray() {
+    let mutex_name = to_wide(TRAY_MUTEX_NAME);
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    if mutex.is_null() {
+        return;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        return;
+    }
+    std::thread::spawn(move || {
+        run_windows_tray_loop();
+    });
+}
+
+#[cfg(windows)]
+fn load_svg_icon() -> Option<HICON> {
+    let icon_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("icon.svg");
+    let svg_data = fs::read(icon_path).ok()?;
+    let options = usvg::Options::default();
+    let tree = usvg::Tree::from_data(&svg_data, &options).ok()?;
+    let size = tree.size();
+    let mut pixmap = tiny_skia::Pixmap::new(TRAY_ICON_SIZE, TRAY_ICON_SIZE)?;
+    let scale_x = TRAY_ICON_SIZE as f32 / size.width();
+    let scale_y = TRAY_ICON_SIZE as f32 / size.height();
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale_x, scale_y),
+        &mut pixmap.as_mut(),
+    );
+
+    let color: HBITMAP = unsafe {
+        CreateBitmap(
+            TRAY_ICON_SIZE as i32,
+            TRAY_ICON_SIZE as i32,
+            1,
+            32,
+            pixmap.data().as_ptr() as *const _,
+        )
+    };
+    if color.is_null() {
+        return None;
+    }
+    let mask_bits = vec![0u8; ((TRAY_ICON_SIZE as usize + 31) / 32) * 4 * TRAY_ICON_SIZE as usize];
+    let mask: HBITMAP = unsafe {
+        CreateBitmap(
+            TRAY_ICON_SIZE as i32,
+            TRAY_ICON_SIZE as i32,
+            1,
+            1,
+            mask_bits.as_ptr() as *const _,
+        )
+    };
+    if mask.is_null() {
+        unsafe {
+            DeleteObject(color as _);
+        }
+        return None;
+    }
+
+    let mut icon_info = ICONINFO {
+        fIcon: 1,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask,
+        hbmColor: color,
+    };
+    let hicon = unsafe { CreateIconIndirect(&mut icon_info) };
+    unsafe {
+        DeleteObject(color as _);
+        DeleteObject(mask as _);
+    }
+    if hicon.is_null() { None } else { Some(hicon) }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        TRAY_MESSAGE_ID => {
+            let event = lparam as u32;
+            if event == WM_LBUTTONUP || event == WM_MOUSEMOVE {
+                let mut point = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut point);
+                show_tray_popup(point);
+                return 0;
+            }
+            if event == WM_RBUTTONUP {
+                let menu = CreatePopupMenu();
+                if !menu.is_null() {
+                    let show_txt = to_wide("Show CodeTime");
+                    let exit_txt = to_wide("Exit tray");
+                    AppendMenuW(menu, 0x0000_0000, TRAY_MENU_SHOW_ID, show_txt.as_ptr());
+                    AppendMenuW(menu, 0x0000_0000, TRAY_MENU_EXIT_ID, exit_txt.as_ptr());
+                    let mut point = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut point);
+                    SetForegroundWindow(hwnd);
+                    let cmd = TrackPopupMenu(
+                        menu,
+                        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                        point.x,
+                        point.y,
+                        0,
+                        hwnd,
+                        std::ptr::null(),
+                    );
+                    if cmd == TRAY_MENU_SHOW_ID as i32 {
+                        let mut point = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut point);
+                        show_tray_popup(point);
+                    } else if cmd == TRAY_MENU_EXIT_ID as i32 {
+                        PostQuitMessage(0);
+                    }
+                    DestroyMenu(menu);
+                }
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_COMMAND => {
+            let cmd = (wparam & 0xFFFF) as usize;
+            if cmd == TRAY_MENU_SHOW_ID {
+                let mut point = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut point);
+                show_tray_popup(point);
+                return 0;
+            }
+            if cmd == TRAY_MENU_EXIT_ID {
+                PostQuitMessage(0);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_PAINT => {
+            if hwnd == POPUP_HWND {
+                draw_popup(hwnd);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEMOVE => {
+            if hwnd == POPUP_HWND {
+                mark_hover();
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONUP => {
+            if hwnd == POPUP_HWND {
+                let x = (lparam as i16) as i32;
+                let y = ((lparam >> 16) as i16) as i32;
+                if point_in_rect(x, y, popup_button_rect()) {
+                    open_dashboard();
+                }
+                hide_popup();
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_TIMER => {
+            if hwnd != POPUP_HWND && wparam == POPUP_HIDE_TIMER_ID {
+                let stale = now_unix_ms().saturating_sub(LAST_HOVER_MS) >= POPUP_HIDE_TIMEOUT_MS;
+                if cursor_inside_popup() || cursor_over_tray_anchor() {
+                    mark_hover();
+                    return 0;
+                }
+                if POPUP_VISIBLE && stale {
+                    hide_popup();
+                }
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DESTROY => {
+            KillTimer(hwnd, POPUP_HIDE_TIMER_ID);
+            PostQuitMessage(0);
+            0
+        }
+        WM_SETCURSOR => {
+            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
+            1
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(windows)]
+fn run_windows_tray_loop() {
+    unsafe {
+        let tray_class_name = to_wide(TRAY_WINDOW_CLASS);
+        let tray_wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(tray_wnd_proc),
+            lpszClassName: tray_class_name.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        if RegisterClassW(&tray_wc) == 0 {
+            return;
+        }
+        let popup_class_name = to_wide(POPUP_WINDOW_CLASS);
+        let popup_wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(tray_wnd_proc),
+            lpszClassName: popup_class_name.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        if RegisterClassW(&popup_wc) == 0 {
+            return;
+        }
+
+        let title = to_wide(TRAY_WINDOW_TITLE);
+        let hwnd = CreateWindowExW(
+            0,
+            tray_class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            std::ptr::null_mut(),
+            HMENU::default(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        SetTimer(hwnd, POPUP_HIDE_TIMER_ID, POPUP_TIMER_INTERVAL_MS, None);
+        let popup_title = to_wide("CodeTime Popup");
+        POPUP_HWND = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            popup_class_name.as_ptr(),
+            popup_title.as_ptr(),
+            WS_POPUP,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            POPUP_WIDTH,
+            POPUP_MIN_HEIGHT,
+            hwnd,
+            HMENU::default(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = TRAY_MESSAGE_ID;
+        TRAY_ICON_HANDLE = load_svg_icon().unwrap_or(std::ptr::null_mut());
+        if TRAY_ICON_HANDLE.is_null() {
+            return;
+        }
+        nid.hIcon = TRAY_ICON_HANDLE;
+        nid.szTip = make_tray_tooltip();
+
+        if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
+            return;
+        }
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        if !TRAY_ICON_HANDLE.is_null() {
+            DestroyIcon(TRAY_ICON_HANDLE);
+            TRAY_ICON_HANDLE = std::ptr::null_mut();
+        }
+    }
+}
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
 
@@ -381,6 +1054,19 @@ impl CodetimeServer {
                 match resp.json::<serde_json::Value>().await {
                     Ok(body) => {
                         if let Some(mins) = body.get("minutes").and_then(|v| v.as_u64()) {
+                            let project = self.project_name.load_full().as_ref().clone();
+                            let mut tray = read_tray_state();
+                            let now = now_unix_ms();
+                            tray.today_minutes = mins;
+                            tray.updated_unix_ms = now;
+                            tray.processes.insert(
+                                std::process::id(),
+                                TrayProcessState {
+                                    project,
+                                    last_seen_unix_ms: now,
+                                },
+                            );
+                            let _ = write_tray_state(&tray);
                             let text = format_duration(mins);
                             self.log(
                                 MessageType::INFO,
@@ -643,6 +1329,7 @@ impl LanguageServer for CodetimeServer {
                 .to_string();
             self.project_root.swap(Arc::new(root.clone()));
             self.project_name.swap(Arc::new(name.clone()));
+            update_tray_process(name.clone());
             self.log(
                 MessageType::LOG,
                 format!("[init] project={name:?}  root={root:?}"),
@@ -731,6 +1418,7 @@ impl LanguageServer for CodetimeServer {
     }
 
     async fn shutdown(&self) -> jsonrpc::Result<()> {
+        remove_tray_process();
         self.log(MessageType::INFO, "CodeTime LSP shutting down")
             .await;
         Ok(())
@@ -849,6 +1537,10 @@ impl LanguageServer for CodetimeServer {
 async fn main() {
     let args = Args::parse();
     let settings = Settings::new(args.server);
+    #[cfg(windows)]
+    {
+        try_start_windows_tray();
+    }
 
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
