@@ -24,15 +24,21 @@ Zed  ──LSP notifications──►  codetime-lsp  ──HTTP POST──►  c
 
 ## Installation (development / local)
 
-> **Prerequisites:** [Rust](https://rustup.rs) (via `rustup`) and [Zed](https://zed.dev).
+> **Prerequisites:** [Rust]([https://rustup.rs](https://rust-lang.org/tools/install/)) (via `rustup`) and [Zed](https://zed.dev).
 
 ### 1 – Clone and build the LSP binary
 
 ```sh
 git clone https://github.com/StarlightV-org/zed-codetime.dev
-cd zed-codetime
 
-# Build the native language server binary
+# THEN
+
+cd zed-codetime
+cargo install --path .
+
+# OR
+
+# Absolute path
 cargo install --path D:\Dev\EXTENTIONS\zed-codetime\codetime-lsp
 ```
 
